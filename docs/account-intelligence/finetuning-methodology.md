@@ -6,8 +6,21 @@
 > the training pipeline. It captures the *why* behind each choice, the exact
 > configuration, the data flow, the eval harness, and the failure modes we
 > already hit and fixed. Read the "Known issues & open decisions" section
-> before building on this — there is one architectural problem (input framing)
-> that is not yet resolved.
+> before building on this.
+>
+> **State as of 2026-10-09 (last commit).** Read this first; sections below are
+> annotated where they differ from the original plan.
+> - **Input framing (§9.1) is resolved in code:** Path B (source bundle → brief)
+>   is implemented and is the generator default. Legacy Path A data is still in
+>   the dataset.
+> - **Constrained decoding (§9.2) is implemented** (`constrained.py`, on by
+>   default in `infer_eval.py`).
+> - **The code still trains `Qwen2.5-7B-Instruct`.** The Qwen3-14B plan (§1, §13)
+>   is a design intent, not done. Treat §1 and §13 as the *option under
+>   consideration*, not the current state.
+> - **No eval results are recorded in the repo** (run outputs are gitignored).
+>   Whether Path B + Outlines clears the 95% schema gate is unknown from the
+>   repo alone.
 
 ---
 
@@ -21,7 +34,13 @@ better schema adherence.
 **Target product:** `account-intelligence-v1` — a model that synthesizes
 account data into structured JSON "briefs" across six enterprise surfaces.
 
-**Deployment profile (updated 2026-06 — supersedes the original 16GB edge target):**
+> **Two deployment targets exist and the choice is open.** The code and
+> `train/export_gguf.sh` still build the original **7B → Q4_K_M GGUF for 16GB
+> Apple Silicon** release. The profile below (Qwen3-14B, vLLM FP8, private
+> enterprise) was proposed in 2026-06 as a replacement but has not been
+> implemented. Decide after the Path B eval numbers (§12).
+
+**Proposed deployment profile (2026-06 — would supersede the 16GB edge target if adopted):**
 - **Private enterprise deployment**, served on **vLLM** (FP8).
 - **~64 GB VRAM** available on the serving host — no longer 16GB-constrained.
 - **Low latency is the priority**; concurrency is low (**2–3 typical, <10**).
@@ -94,9 +113,11 @@ sequence length** (16K+, covering the max ~13.4k-token records) and faster.
 
 ## 4. The stack
 
-- **Base model:** **`Qwen3-14B-Instruct`** (dense), thinking-mode off — chosen
-  per the §1 deployment profile. *Rounds 1–4 used
-  `unsloth/Qwen2.5-7B-Instruct-bnb-4bit`; see §13 for the migration.*
+- **Base model (current):** `unsloth/Qwen2.5-7B-Instruct-bnb-4bit`
+  (`BASE_MODEL` in `train/train_lora.py`; `infer_eval.py` defaults to
+  `Qwen/Qwen2.5-7B-Instruct`, `export_gguf.sh` merges into the same).
+- **Base model (proposed):** `Qwen3-14B` (dense), thinking-mode off, per the §1
+  profile. Not yet adopted; see §13 for the migration.
 - **Method:** QLoRA (4-bit frozen base + trainable LoRA adapters) via **Unsloth**
   `FastLanguageModel` for the patched kernels + memory savings. (With more VRAM
   on bare metal, full bf16 LoRA or a higher-rank adapter is also on the table.)
@@ -113,11 +134,15 @@ sequence length** (16K+, covering the max ~13.4k-token records) and faster.
 schemas/account-intelligence/schema.json   # THE contract (strict)
 prompts/account-intelligence/              # generator system + user prompts
 generate.py                                # Claude teacher → synthetic examples
-datasets/account-intelligence/             # example-NNN.json gold/synthetic (~572)
-  └─ eval_split.txt                        # held-out IDs (50) — frozen eval set
+datasets/account-intelligence/             # example-NNN.json (~572 Path A + Path B additions)
+  └─ eval_split.txt                        # held-out IDs (110: 50 path-a + 60 path-b)
 train/format_jsonl.py                      # examples → train.jsonl / eval.jsonl
 train/data/{train.jsonl, eval.jsonl}       # chat-format training records
 ```
+
+Prompts live in `prompts/account-intelligence/`: `system-prompt.md` (Path A
+generator), `source-bundle-generator.md` (Path B call 1), and
+`inference-system-prompt.md` (the production prompt Path B trains with).
 
 ### 5.1 Schema-first (`schema.json`)
 - The schema is the **product spec**. It defines every field, type, and
@@ -131,31 +156,49 @@ train/data/{train.jsonl, eval.jsonl}       # chat-format training records
   item (encoded in `eval.py` `CLAIM_PATHS`).
 
 ### 5.2 Synthetic generation (`generate.py`)
-- Claude is the **teacher model**. Given a system prompt (the "synthetic example
-  generator" prompt) and a slot-filled user prompt with knobs
-  (`surface`, `account_shape`, `edge_cases`, `source_mix`), it emits one
-  schema-valid brief.
+- Claude is the **teacher model**, called through an OpenAI-compatible
+  interface (`GATEWAY_API_KEY` / `GATEWAY_BASE_URL`; falls back to
+  `ANTHROPIC_API_KEY`, used directly when the base URL is `api.anthropic.com`).
+  Default model `claude-sonnet-4-5-20250929`.
+- **`--mode path-b` (default):** two calls per example. Call 1 generates a
+  realistic **source bundle** from the knobs (`surface`, `account_shape`,
+  `edge_cases`, `source_mix`) using `source-bundle-generator.md`. Call 2
+  generates the **brief** from that bundle, given the schema, with the full
+  `max_tokens` budget (24000) and truncation detection/correction. Up to 8
+  validation retries.
+- **`--mode path-a` (legacy):** one call, knobs -> brief only, using
+  `system-prompt.md`. Produced the original ~572 examples.
 - Output is JSON-validated against the schema with a retry loop; there is a
   cost cap (`--cost-cap`) and a `--dry-run`.
 - Each generated `example-NNN.json` carries a top-level **`_meta`** block:
   generator bookkeeping (`synthetic: true`, `shape_constraints`,
-  `edge_cases_included`, `surface`, …). **`_meta` is annotation, not contract.**
+  `edge_cases_included`, `surface`, ...). **`_meta` is annotation, not contract.**
+  Path B examples additionally carry `source_bundle` and nest the output under
+  `brief`.
 
 ### 5.3 Formatting to training records (`format_jsonl.py`)
-For each `example-NNN.json`, `build_record` produces a 3-message chat record:
+For each example, `build_record` produces a 3-message chat record. It branches
+on whether the example has a `source_bundle`:
+
+**Path B (examples with `source_bundle`):**
+- **system** = `inference-system-prompt.md`, the short production prompt, which
+  lists the allowed enum values.
+- **user** = the source bundle.
+- **assistant** = the brief as JSON, `_meta` stripped.
+
+**Path A (legacy, no `source_bundle`):**
 - **system** = the generator's system prompt (verbatim, ~25KB).
-- **user** = `reconstruct_user_prompt(meta, surface)` — rebuilds the
-  knob-based generation request ("Generate one synthetic example with these
-  parameters: surface, account_shape, edge_cases, source_mix").
-- **assistant** = the brief as a JSON string **with `_meta` stripped**
-  (`assistant_doc = {k: v for k, v in doc.items() if k != "_meta"}`).
+- **user** = `reconstruct_user_prompt(meta, surface)`, the knob-based request.
+- **assistant** = the brief as JSON, `_meta` stripped.
 
 Records whose ID is in `eval_split.txt` go to `eval.jsonl`; the rest to
-`train.jsonl`. Split is roughly 520 train / 50 eval.
+`train.jsonl`. The split is now **110 held-out IDs** (50 Path A + 60 Path B,
+stratified by surface and shape, seed 42). `--path-b-only` drops all legacy
+Path A records from both outputs.
 
-> ⚠️ **This input framing is the open architectural problem.** See §9.1. The
-> model is currently trained on `(generator prompt + knobs) → brief`, i.e. it
-> learns to *impersonate the data generator*, not to ingest real account data.
+> Path A records teach the model to impersonate the data generator (section
+> 9.1). They remain in the dataset by default. Use `--path-b-only` for a
+> production-faithful run; whether to keep them in the mix is an open question.
 
 ---
 
@@ -188,12 +231,12 @@ Run via `train/run.sh <run-name> [extra args…]` (wraps it in tmux + a log file
 so it survives SSH drops; forwards extra args to the script).
 
 ### 7.1 Hyperparameters (locked in-file, versioned with the run)
-> Values below are the **round 1–4 (Qwen2.5-7B / DGX Spark)** settings. For the
-> Qwen3-14B bare-metal profile, the ones that change are flagged inline; the
-> rest are reasonable starting points. Re-tune after the first 14B run.
+> Values below match `train/train_lora.py` as committed. Lines marked
+> `# PROPOSED` are what the Qwen3-14B plan (§13) would change; they are **not**
+> in the code.
 ```
-BASE_MODEL        = Qwen/Qwen3-14B          # CHANGED (was unsloth/Qwen2.5-7B-Instruct-bnb-4bit)
-MAX_SEQ_LENGTH    = 16384                   # CHANGED — full coverage on bare metal w/ FA2 (was 8192 on Spark)
+BASE_MODEL        = unsloth/Qwen2.5-7B-Instruct-bnb-4bit   # PROPOSED: Qwen/Qwen3-14B
+MAX_SEQ_LENGTH    = 16384                   # restored from 8192 (Spark cap) for sole-tenant runs
 LORA_RANK         = 16
 LORA_ALPHA        = 32
 LORA_DROPOUT      = 0.0           # Unsloth-recommended for speed
@@ -201,13 +244,13 @@ TARGET_MODULES    = q,k,v,o,gate,up,down  (all attention + MLP projections)
 LEARNING_RATE     = 1e-4          # dropped from 2e-4 after round 1 over-memorized
 PER_DEVICE_BATCH  = 1
 GRAD_ACCUM_STEPS  = 16            # effective batch = 16
-NUM_EPOCHS        = 1             # ~33 optimizer steps over ~520 examples
+NUM_EPOCHS        = 2             # was 1; warmup/step counts below are from the 1-epoch era
 WARMUP_STEPS      = 5
 WEIGHT_DECAY      = 0.01
 LR_SCHEDULER      = cosine
 OPTIM             = adamw_8bit
 PRECISION         = bf16
-SAVE_STEPS = EVAL_STEPS = 10 ; LOGGING_STEPS = 1
+SAVE_STEPS = 10 ; LOGGING_STEPS = 1 ; eval_strategy = "no"   # in-loop eval removed
 ```
 
 ### 7.2 Completion-only loss (the `CompletionOnlyCollator`)
@@ -256,7 +299,8 @@ start `PER_DEVICE_BATCH=1`/`GRAD_ACCUM=16`, raise batch if headroom allows.
 - **`VramLogCallback`** — logs peak alloc/reserved/free every N steps to
   `vram.log`. (Confirms headroom; we run at ~11.6GB peak.)
 - **`SanityCheckCallback`** — on each save, generates output for **exactly 3**
-  eval examples into `<checkpoint>/sanity_outputs/`. **No scoring, no parsing,
+  eval examples into `<checkpoint>/sanity_outputs/` (`max_new_tokens=512`, so
+  these are prefixes, not full briefs). **No scoring, no parsing,
   no eval.py.** Just a "model isn't broken" smoke test (minutes, not hours).
   - *This replaced a `PostCheckpointEvalCallback` that ran full generation on
     all 50 eval examples at every checkpoint and wedged training for 8+ hours.*
@@ -284,18 +328,39 @@ unified pool with a co-resident vLLM risk; retune it for the bare-metal GPU**
 ## 8. Inference for eval (`infer_eval.py`)
 
 Because generation was deliberately removed from the training loop (§7.5),
-there is a standalone script to produce predictions for the held-out set:
+there is a standalone script to produce predictions for the held-out set. It
+has three mutually exclusive sources:
 
 ```bash
+# Fine-tuned adapter (Unsloth resolves base + adapter from adapter_config)
 uv run python infer_eval.py --adapter train/runs/<run>/final \
     --out train/runs/<run>/eval_outputs [--limit N]
-uv run python eval.py --model train/runs/<run>/eval_outputs
+
+# Untuned base model — the before-fine-tuning baseline (plain transformers,
+# CUDA or Apple MPS, no Unsloth)
+uv run python infer_eval.py --no-adapter --out train/runs/baseline/eval_outputs
+
+# Quantized GGUF through a local llama.cpp llama-server (needs it on PATH)
+uv run python infer_eval.py --gguf <file>.Q4_K_M.gguf --out train/runs/gguf_eval
+
+uv run python eval.py --model <out dir>
 ```
 
-It loads the finished adapter (Unsloth resolves base + adapter from
-`adapter_config`), generates a brief per eval record, and writes
-`<id>.raw.txt` (always) and `<id>.json` (if parseable). Key robustness details
-learned the hard way:
+Generation is **schema-constrained by default**: `constrained.py` builds an
+Outlines generator from `schema.json` (minus `_meta`), so every token keeps the
+output on a schema-valid path. `--gguf` applies the same cleaned schema via
+llama.cpp's JSON-schema grammar. `--unconstrained` reproduces the free-running
+`generate()` baseline. Limits of constraining: `uniqueItems` isn't expressible
+(arrays are length-capped and deduped after parsing), property order is fixed to
+`schema.json`'s order, and a generation cut off at `--max-new-tokens` is still a
+truncated, unparseable prefix.
+
+> ⚠️ `--max-seq-length` defaults to **8192** in `infer_eval.py` while training
+> now runs at 16384. Pass `--max-seq-length 16384` for long records, or inputs
+> will be truncated differently than in training.
+
+It writes `<id>.raw.txt` (always) and `<id>.json` (if parseable). Key
+robustness details learned the hard way:
 - **Greedy decoding degenerates** into repetition loops (`"0000…"`,
   `"sf_activity"…`). Mitigated with `--repetition-penalty` (default 1.15).
 - **The model appends a trailing `{"_meta": …}` object**, so a naive
@@ -309,8 +374,15 @@ learned the hard way:
 
 ## 9. Known issues & open decisions (READ BEFORE EXTENDING)
 
-### 9.1 ⚠️ The model is a clone of the *generator*, not an inference model
-This is the most important open problem. Training pairs are
+### 9.1 The model is a clone of the *generator*, not an inference model — Path B implemented, results not yet recorded
+**Status:** Path B (below) is built: `generate.py --mode path-b` is the default,
+`format_jsonl.py` pairs source bundle → brief with `inference-system-prompt.md`,
+and the eval split includes 60 Path B holdouts. Legacy Path A records are still
+in the default training mix. **Open:** run a Path B (ideally `--path-b-only`)
+round and record whether invented accounts and generator-vocabulary leakage are
+actually gone. The rest of this section is the original problem statement.
+
+Training pairs for Path A are
 `(generator system prompt + generation knobs) → brief`. There is **no real
 account-data input** in the training records — the synthetic generator invented
 the account *and* its evidence from knobs in one shot, so the only "input" is
@@ -332,22 +404,29 @@ the knobs. Consequences observed in eval:
   makes the model usable on live accounts. Requires regen + reformat + retrain.
 
 The README's production vision ("synthesize Salesforce/Slack/Confluence into
-briefs") requires **Path B**. Decide this before investing more training.
+briefs") requires **Path B**. Decision made: Path B is the default.
 
-### 9.2 Strict schema + cross-section leaks
+### 9.2 Strict schema + cross-section leaks — constrained decoding implemented
 With `additionalProperties: false`, the model fails M1 if it places a *valid*
 field in the *wrong* section (observed: `open_in_meeting`/`watch_for` leaking
-from `must_address` items into `pipeline` items). Constrained decoding
-(Outlines) is the planned structural fix; more training may reduce it.
+from `must_address` items into `pipeline` items). `constrained.py` now masks
+tokens to the schema via Outlines, and `infer_eval.py` uses it by default.
+**Open:** measure constrained vs. `--unconstrained` M1, and watch for a side
+effect: key order is fixed to `schema.json`'s `properties` order, so a section
+can't be emitted "late".
 
-### 9.3 Truncation at 8192 — RESOLVED by the bare-metal move (see §7.4)
-Was a Spark-only constraint (broken FA2 → eager attention). On bare metal with
-FA2 we train at 16384 and stop truncating. Closed once the first 14B run lands.
+### 9.3 Truncation at 8192 — training side fixed; inference default still 8192
+Training now runs at `MAX_SEQ_LENGTH = 16384` (`train_lora.py`), which covers the
+longest ~13.4k-token records. Note `infer_eval.py --max-seq-length` still
+defaults to 8192; pass 16384 explicitly (§8). Whether the original FA2 problem
+is gone depends on the training box, which the repo doesn't record.
 
 ### 9.4 Output length / termination
 Long surfaces (escalation, meeting_prep) produce very large briefs that can hit
-the token cap or fail to terminate cleanly. Repetition penalty helps; a working
-schema-constrained decoder would help more.
+the token cap or fail to terminate cleanly. Repetition penalty helps. Outlines
+does **not** fix this: a generation cut off at `--max-new-tokens` is still a
+truncated, unparseable prefix, so callers must handle parse failures (the retry
+middleware that would do so is not built).
 
 ---
 
@@ -359,7 +438,8 @@ schema-constrained decoder would help more.
 | 2 | `train_loss = 0` | Collator masked **everything** (string-template token mismatch). Fix: rewrite collator to use Qwen2.5 token IDs + self-test guard |
 | 3 | Quietly truncated to 1024 | `max_seq_length` passed to the wrong place; ignored. Fix: pass via **`SFTConfig`** |
 | 4 | OOM hard-crash; then 8h-per-checkpoint stall | vLLM co-resident in unified memory (added preflight); eval callback ran full 50-example generation inline (replaced with 3-example SanityCheck); seq 16384 too slow on eager attention (dropped to 8192) |
-| (post-4 eval) | parse rate 1/8 | trailing `_meta` object + greedy repetition (fixed in `infer_eval.py`); + the §9.1 framing issue (open) |
+| (post-4 eval) | parse rate 1/8 | trailing `_meta` object + greedy repetition (fixed in `infer_eval.py`); + the §9.1 framing issue (addressed by Path B, results not yet recorded) |
+| 5+ | not recorded | Later rounds (the GGUF export script cites `round10`) happened on Qwen2.5-7B at 16384 seq / 2 epochs, but run logs and eval scores are gitignored (`train/runs/`) and not in the repo. **Fill this table in from the training box.** |
 
 ---
 
@@ -394,22 +474,32 @@ uv run python eval.py --model train/runs/round5/eval_outputs
 
 ## 12. Roadmap context
 
-- [ ] Resolve §9.1 (Path A vs B) — **gating decision; biggest accuracy lever**
-- [ ] Outlines constrained decoding + retry middleware (schema-valid output guarantee)
-- [ ] Stand up bare-metal training; migrate base to **Qwen3-14B** (see §13)
+- [x] Resolve §9.1 (Path A vs B) — Path B implemented and default
+- [ ] Record Path B eval results: base vs. adapter, constrained vs. unconstrained, M1 ≥ 95%
+- [x] Outlines constrained decoding (`constrained.py`)
+- [ ] Retry middleware (handle truncated/unparseable generations)
+- [x] GGUF export (`train/export_gguf.sh`) and `--gguf` eval path
+- [ ] Automate M2/M4/M6 (LLM judge over the source bundle)
+- [ ] Decide 7B (current) vs. Qwen3-14B, then migrate if needed (see §13)
 - [ ] Fine-tune **Qwen3-32B teacher → distill to Qwen3-14B** (the deploy model)
 - [ ] Serve on **vLLM at FP8** for private enterprise deployment (~64GB VRAM, low concurrency)
 - [ ] Release `account-intelligence-v1` (internal/private; HF optional)
 
 ### Accuracy levers, in priority order (don't over-invest in model size)
-1. **§9.1 input framing (Path B)** — the model currently learns the wrong task. Biggest gain.
-2. **Outlines constrained decoding** — eliminates the structural failures (field placement, enums, trailing `_meta`).
+1. **§9.1 input framing (Path B)** — implemented; the gain is unmeasured until a Path B round is scored.
+2. **Outlines constrained decoding** — implemented; should remove the structural failures (field placement, enums, trailing `_meta`). Unmeasured.
 3. **More/cleaner data** — ~520 examples is thin.
 4. **Base upgrade (Qwen2.5-7B → Qwen3-14B)** — real but smallest marginal gain.
 
 ---
 
-## 13. Migration: Qwen2.5-7B → Qwen3-14B (bare metal)
+## 13. Migration: Qwen2.5-7B → Qwen3-14B (bare metal) — NOT STARTED
+
+> None of the steps below are done: `train_lora.py` still uses Qwen2.5-7B.
+> `pyproject.toml` already splits Linux/CUDA training deps from cross-platform
+> inference deps, and `torchvision` is pinned to the cu128 index on Linux.
+> Also update `infer_eval.py` (`DEFAULT_BASE_MODEL`) and `train/export_gguf.sh`
+> (`BASE_MODEL`, output name `account-intelligence-7b-*`) when switching.
 
 Touchpoints when switching the base model (do these in order; the first run is a
 shakedown, not a quality run):
